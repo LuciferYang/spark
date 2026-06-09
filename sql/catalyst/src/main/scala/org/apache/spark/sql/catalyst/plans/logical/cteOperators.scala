@@ -125,6 +125,25 @@ case class UnionLoopRef(
  *                          today; under the same two conditions, any other partitioning raises an
  *                          UnsupportedOperationException when the CTE reference is replaced with a
  *                          repartition.
+ * @param correlatedSubqueryRef If true, at least one reference to this CTE was originally placed
+ *                              inside a correlated subquery expression (a SubqueryExpression with
+ *                              non-empty outerAttrs). This field is populated by
+ *                              `TagCorrelatedCTERefs` BEFORE `RewriteCorrelatedScalarSubquery`
+ *                              decorrelates the subquery into a join, so the signal survives the
+ *                              decorrelation. `ReplaceCTERefWithCache` reads this field to skip
+ *                              caching CTEs that match the q1/q31/q39a regression pattern, where
+ *                              materialising the CTE would block the per-key specialisation that
+ *                              the decorrelated join can otherwise exploit via runtime filters
+ *                              and predicate pushdown.
+ * @param pruningVeto If true, caching this CTE would block outer DPP/DFP pruning of its
+ *                    fact-table scans AND no in-body PartitionPruning opportunity substitutes
+ *                    for the lost outer pruning. Populated by `TagPruningVetoCTE`. Honored by
+ *                    `InlineCTE.shouldInline` (forces inlining) and by
+ *                    `ReplaceCTERefWithCache.shouldAutoCache` (refuses materialisation).
+ *                    Controlled by `spark.sql.auto.cte.skipWhenPruningApplicable` (default
+ *                    true). Structural field because the rule may re-fire across `transform`
+ *                    clone-and-modify and we need the flag to survive; precedent is
+ *                    `correlatedSubqueryRef` above.
  */
 case class CTERelationDef(
     child: LogicalPlan,
@@ -134,20 +153,26 @@ case class CTERelationDef(
     maxDepth: Option[Int] = None,
     materialized: Option[Boolean] = None,
     forceSkipInline: Boolean = false,
-    forcePartitioning: Option[Partitioning] = None) extends UnaryNode {
+    forcePartitioning: Option[Partitioning] = None,
+    correlatedSubqueryRef: Boolean = false,
+    pruningVeto: Boolean = false) extends UnaryNode {
 
   // FORCE_SKIP_INLINE_CTE_DEF lets the CTE reuse rules skip a plan with no forced definition.
   final override val nodePatterns: Seq[TreePattern] =
     if (forceSkipInline) Seq(CTE, FORCE_SKIP_INLINE_CTE_DEF) else Seq(CTE)
 
-  // Keep the default string representation stable when `forceSkipInline` and `forcePartitioning`
-  // are not set, so existing plan comparisons and golden files are unaffected by the new fields.
-  // The materialization option is printed as its keyword, and omitted when unspecified.
+  // Keep the default string representation stable when `forceSkipInline`, `forcePartitioning`,
+  // `correlatedSubqueryRef` and `pruningVeto` are not set, so existing plan comparisons and golden
+  // files are unaffected by the new fields. The materialization option is printed as its keyword,
+  // and omitted when unspecified. The two auto-CTE flags are printed by name, since a bare
+  // `true` cannot say which of them it is.
   override def stringArgs: Iterator[Any] = {
     val option = materialized.map(m => if (m) "MATERIALIZED" else "NOT MATERIALIZED")
     Iterator(child, id, originalPlanWithPredicates, underSubquery, maxDepth, option) ++
       (if (forceSkipInline) Iterator(forceSkipInline) else Iterator.empty) ++
-      (if (forcePartitioning.isDefined) Iterator(forcePartitioning) else Iterator.empty)
+      (if (forcePartitioning.isDefined) Iterator(forcePartitioning) else Iterator.empty) ++
+      (if (correlatedSubqueryRef) Iterator("correlatedSubqueryRef") else Iterator.empty) ++
+      (if (pruningVeto) Iterator("pruningVeto") else Iterator.empty)
   }
 
   override def maxRows: Option[Long] = if (conf.getConf(SQLConf.CTE_RELATION_DEF_MAX_ROWS)) {

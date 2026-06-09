@@ -26,10 +26,11 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, PrepareHiveScanRead, PruneFileSourcePartitions, PullOutVariantExtractions, PushVariantIntoScan, SchemaPruning, V1Writes}
 import org.apache.spark.sql.execution.datasources.v2.{GroupBasedRowLevelOperationScanPlanning, OptimizeMetadataOnlyDeleteFromTable, PrepareExternalLookupJoin, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown, V2Writes}
-import org.apache.spark.sql.execution.dynamicpruning.{CleanupDynamicPruningFilters, PartitionPruning, RowLevelOperationRuntimeGroupFiltering}
+import org.apache.spark.sql.execution.dynamicpruning.{CleanupDynamicPruningFilters, PartitionPruning, RowLevelOperationRuntimeGroupFiltering, TagPruningVetoCTE}
 import org.apache.spark.sql.execution.externalUDF.{ExtractExternalUDFFromWindow, PlanExternalUDFs}
 import org.apache.spark.sql.execution.planmerging.MergeSubplans
 import org.apache.spark.sql.execution.python.{ExtractGroupingPythonUDFFromAggregate, ExtractPythonUDFFromAggregate, ExtractPythonUDFFromLambda, ExtractPythonUDFs, ExtractPythonUDTFs}
+import org.apache.spark.sql.internal.SQLConf
 
 class SparkOptimizer(
     catalogManager: CatalogManager,
@@ -79,7 +80,19 @@ class SparkOptimizer(
   override def defaultBatches: Seq[Batch] = {
     // Run after Finish Analysis, so the SQL text of a constant parse_sql call already has
     // SpecialDatetimeValues and ComputeCurrentTime applied.
-    val superBatches = super.defaultBatches
+    // `CleanUpTempCTEInfo` normally runs at the end of the operator-optimization batch and
+    // clears `originalPlanWithPredicates`. `ReplaceCTERefWithCache.prePushdownBody` is the one
+    // reader of that field, so the batch is moved into "Replace CTE with Repartition" below --
+    // but only when the feature that reads it is on. With the feature off, keeping the field
+    // alive makes every `CTERelationDef` carry a second copy of its body through the ~20 batches
+    // in between, and that copy participates in `equals`/`hashCode`/`canonicalized` while the
+    // ExprIds inside it are never normalized -- `doCanonicalize` only reaches children, and this
+    // field is a plain case-class argument.
+    val superBatches = if (conf.getConf(SQLConf.AUTO_REUSED_CTE_ENABLED)) {
+      super.defaultBatches.filterNot(_.name == "Clean Up Temporary CTE Info")
+    } else {
+      super.defaultBatches
+    }
     val finishAnalysis = superBatches.indexWhere(_.name == "Finish Analysis")
     assert(finishAnalysis >= 0, "Finish Analysis batch is missing")
     flattenBatches(Seq(
@@ -90,6 +103,16 @@ class SparkOptimizer(
       // validated.
       Batch("Form External Lookup Join", Once, FormExternalLookupJoin),
       preOptimizationBatches,
+      // Tag CTEs whose references appear inside correlated subqueries BEFORE
+      // RewriteCorrelatedScalarSubquery decorrelates them. The tag is read by `InlineCTE` and
+      // `ReplaceCTERefWithCache` to skip caching for the q1/q31/q39a regression pattern. Must run
+      // before any rule that touches SubqueryExpression structure.
+      Batch("Tag Correlated CTE Refs", Once, TagCorrelatedCTERefs),
+      // Tag CTE definitions whose body contains a partitioned/runtime-filterable fact scan that
+      // would be MORE valuable as the target of outer DPP/DFP pruning than as a cached
+      // InMemoryRelation. Read by `InlineCTE` and `ReplaceCTERefWithCache`; see
+      // `spark.sql.auto.cte.skipWhenPruningApplicable`.
+      Batch("Tag Pruning Veto CTE", Once, TagPruningVetoCTE),
       superBatches.take(finishAnalysis + 1),
       Batch("Evaluate parse_sql", Once, EvaluateParseSql),
       superBatches.drop(finishAnalysis + 1),
@@ -150,7 +173,8 @@ class SparkOptimizer(
         ConstantFolding,
         EliminateLimits),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
-      Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
+      Batch("Replace CTE with Repartition", Once,
+        ReplaceCTERefWithCache, ReplaceCTERefWithRepartition, CleanUpTempCTEInfo),
       Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
       // Must run last: it inspects the final plan shape to mark scans that can run in a single
       // task, and no subsequent rule should reshape the plan or copy the marked scan nodes.
@@ -188,7 +212,16 @@ class SparkOptimizer(
       // correctness behavior, not an optional optimization, so the rule must not be excludable.
       // Disabling DPP is done by excluding PartitionPruning (the inserter), after which this rule
       // is a no-op.
-      CleanupDynamicPruningFilters.ruleName)
+      CleanupDynamicPruningFilters.ruleName,
+      // The four auto-CTE rules are one indivisible unit. `InlineCTE`'s carve-out keys off
+      // `AUTO_REUSED_CTE_ENABLED`, not off whether these rules are present, so excluding any
+      // of them leaves a multi-reference CTE neither inlined nor cached: it falls through to
+      // `ReplaceCTERefWithRepartition`, which by its own comment produces an unresolved plan.
+      // Excluding `TagCorrelatedCTERefs` is the quiet variant -- `correlatedSubqueryRef`
+      // stays false and the q1/q31/q39a regression guard is switched off with no error.
+      ReplaceCTERefWithCache.ruleName,
+      TagCorrelatedCTERefs.ruleName,
+      TagPruningVetoCTE.ruleName)
 
   /**
    * Optimization batches that are executed before the regular optimization batches (also before
