@@ -261,7 +261,7 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
   }
 
 
-  private def hasSelectivePredicate(plan: LogicalPlan): Boolean = plan.exists {
+  private[spark] def hasSelectivePredicate(plan: LogicalPlan): Boolean = plan.exists {
     case f: Filter => isLikelySelective(f.condition)
     // A V2 scan may take a filter in fully and leave no `Filter` above it, as a built-in file
     // scan does with a partition filter, where V1 keeps one. A scan with a row-selecting
@@ -343,7 +343,7 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
    *   (1) it can not be a stream
    *   (2) it needs to contain a selective predicate or a cheaply-recomputable materialized input
    */
-  private def hasPartitionPruningFilter(plan: LogicalPlan): Boolean = {
+  private[spark] def hasPartitionPruningFilter(plan: LogicalPlan): Boolean = {
     !plan.isStreaming &&
       (hasSelectivePredicate(plan) || isCheaplyRecomputableMaterializedPlan(plan))
   }

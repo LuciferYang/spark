@@ -26,6 +26,8 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys._
+import org.apache.spark.internal.config.ConfigEntry
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
@@ -48,7 +50,7 @@ import org.apache.spark.sql.execution.datasources.{
   HadoopFsRelation,
   LogicalRelation,
   LogicalRelationWithTable}
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, ChangelogTable, DataSourceV2Relation, ExtractV2CatalogAndIdentifier, ExtractV2Table, FileTable, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, ChangelogTable, DataSourceV2Relation, DataSourceV2ScanRelation, ExtractV2CatalogAndIdentifier, ExtractV2Table, FileTable, V2TableRefreshUtil}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -88,10 +90,96 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   @transient @volatile
   private var cachedData = IndexedSeq[CachedData]()
 
+  // The entries `registerCachedData` added and nobody has cached explicitly since, by identity:
+  // only these may be dropped by auto-CTE expiry. An equal user cache is a no-op in `cacheQuery`
+  // that shares the auto entry, so matching by `sameResult` would drop the user's cache as well.
+  // Each maps to the `CacheManager.fileReadConfs` of the session that ran it.
+  // Synchronized on its own as well: `useCachedData` reads it without holding this manager's lock.
+  @transient
+  private val autoEntries = java.util.Collections.synchronizedMap(
+    new java.util.IdentityHashMap[CachedData, Seq[String]])
+
+  // Told the auto-CTE entries this manager drops on its own -- `UNCACHE`, `REFRESH`, a write, a
+  // user taking one over -- so their tracking rows go with them: with `ttl=0` nothing else would
+  // ever remove those rows.
+  @transient @volatile
+  private var autoEntriesDropped: Seq[CachedData] => Unit = _ => ()
+
+  private[sql] def onAutoEntriesDropped(f: Seq[CachedData] => Unit): Unit = {
+    autoEntriesDropped = f
+  }
+
+  // Bumped under this manager's lock by every invalidation. An auto-CTE entry is registered at
+  // execution from a plan analyzed earlier; one analyzed before an invalidation may hold a
+  // listing of the files it replaced, which a plan built afterwards still matches by `sameResult`.
+  @transient @volatile
+  private var invalidations = 0L
+
+  private[sql] def invalidationCount: Long = invalidations
+
+  // The count of the last invalidation that may have changed the files under each root, keyed by
+  // `CacheManager.rootKey`; cache-only operations such as `clearCache` never add one. An
+  // invalidation whose roots are unknown or were not worked out, and a root trimmed to bound the
+  // map, move `filesChangedEverywhereAt` instead. Guarded by this manager's lock.
+  @transient
+  private val filesChangedAt = new java.util.LinkedHashMap[String, java.lang.Long]()
+  @transient @volatile
+  private var filesChangedEverywhereAt = 0L
+
+  // Whether any session has used auto-CTE caching. Until then the roots an invalidation changed
+  // are not worked out, so a session that never enables it does no more work than without it.
+  @transient @volatile
+  private var autoCteUsed = false
+
+  private[sql] def noteAutoCteUsed(): Unit = autoCteUsed = true
+
+  /**
+   * Bumps `invalidations` for one that may change files. `changedRoots`, the roots whose files it
+   * may change, is evaluated once auto-CTE caching has been used, and outside this manager's lock.
+   */
+  private def noteInvalidation(changedRoots: => Option[Seq[String]]): Unit = {
+    val roots = if (autoCteUsed) changedRoots else None
+    recordInvalidation(roots)
+  }
+
+  private def recordInvalidation(changedRoots: Option[Seq[String]]): Unit = this.synchronized {
+    invalidations += 1
+    changedRoots match {
+      case None => filesChangedEverywhereAt = invalidations
+      case Some(roots) =>
+        roots.foreach { root =>
+          filesChangedAt.remove(root)
+          filesChangedAt.put(root, invalidations)
+        }
+        while (filesChangedAt.size > CacheManager.MaxChangedRoots) {
+          val eldest = filesChangedAt.entrySet().iterator()
+          filesChangedEverywhereAt = math.max(filesChangedEverywhereAt, eldest.next().getValue)
+          eldest.remove()
+        }
+    }
+  }
+
+  /** Whether `listing` may predate a change to the files it covers. */
+  private[sql] def changedSince(listing: CacheManager.Listing): Boolean = listing.roots match {
+    case None => invalidations != listing.since
+    case Some(roots) =>
+      filesChangedEverywhereAt > listing.since || {
+        val changed = filesChangedAt.entrySet().iterator()
+        var found = false
+        while (!found && changed.hasNext) {
+          val e = changed.next()
+          found = e.getValue > listing.since && roots.exists(CacheManager.overlaps(_, e.getKey))
+        }
+        found
+      }
+  }
+
   /** Clears all cached tables. */
   def clearCache(): Unit = this.synchronized {
     cachedData.foreach(_.cachedRepresentation.cacheBuilder.clearCache())
     cachedData = IndexedSeq[CachedData]()
+    autoEntries.clear()
+    recordInvalidation(Some(Nil))
     CacheManager.logCacheOperation(log"Cleared all Dataframe cache entries")
   }
 
@@ -153,7 +241,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         log"Asked to cache a plan that is inapplicable for caching: " +
         log"${MDC(LOGICAL_PLAN, unnormalizedPlan)}"
       )
-    } else if (lookupCachedDataInternal(normalizedPlan).nonEmpty) {
+    } else if (adoptIfCached(normalizedPlan)) {
       logWarning("Asked to cache already cached data.")
     } else {
       val sessionWithConfigsOff = getOrCloneSessionWithConfigsOff(spark)
@@ -167,7 +255,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       }
 
       this.synchronized {
-        if (lookupCachedDataInternal(normalizedPlan).nonEmpty) {
+        if (adoptIfCached(normalizedPlan)) {
           logWarning("Data has already been cached.")
         } else {
           // the cache key is the normalized plan
@@ -177,6 +265,64 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
             log"${MDC(DATAFRAME_CACHE_ENTRY, cd)}")
         }
       }
+    }
+  }
+
+  /**
+   * Builds the `InMemoryRelation` for `planToCache` but does NOT make it reusable: the returned
+   * entry is invisible to `lookupCachedData` until someone passes it to `registerCachedData`.
+   *
+   * This is the split auto-CTE caching needs. `cacheQuery` registers into `cachedData`, which
+   * every session sharing this `SharedState` consults through `QueryExecution.useCachedData`, so
+   * calling it from an optimizer rule made `EXPLAIN` -- or one read of `optimizedPlan` -- publish
+   * a cache entry that unrelated queries could then hit and materialise for real. Preparing here
+   * and registering at execution keeps the decision in the plan and the publication in the run.
+   *
+   * Returns `None` when there is nothing to cache (NONE level, or a `Command`).
+   */
+  private[sql] def prepareCachedData(
+      spark: SparkSession,
+      planToCache: LogicalPlan,
+      tableName: Option[String],
+      storageLevel: StorageLevel): Option[CachedData] = {
+    if (storageLevel == StorageLevel.NONE || planToCache.isInstanceOf[Command]) {
+      None
+    } else {
+      val normalized = QueryExecution.normalize(spark, planToCache)
+      val sessionWithConfigsOff = getOrCloneSessionWithConfigsOff(spark)
+      val inMemoryRelation = sessionWithConfigsOff.withActive {
+        val qe = sessionWithConfigsOff.sessionState.executePlan(planToCache)
+        InMemoryRelation(storageLevel, qe, tableName)
+      }
+      Some(CachedData(normalized, inMemoryRelation))
+    }
+  }
+
+  /**
+   * Makes an entry from `prepareCachedData` reusable, and returns whether it did. A no-op
+   * returning false when an equal plan is already registered, which is what happens when two
+   * executions race on the same body, or when the files of one of `listings` may have changed
+   * since it was taken.
+   */
+  private[sql] def registerCachedData(
+      cd: CachedData,
+      readConf: SQLConf = SQLConf.get,
+      listings: Seq[CacheManager.Listing] = Nil): Boolean = this.synchronized {
+    if (listings.exists(changedSince)) {
+      CacheManager.logCacheOperation(log"Auto-CTE entry prepared before an invalidation:" +
+        log"${MDC(DATAFRAME_CACHE_ENTRY, cd)}")
+      false
+    } else if (lookupCachedDataInternal(cd.plan).nonEmpty) {
+      CacheManager.logCacheOperation(log"Auto-CTE entry already registered:" +
+        log"${MDC(DATAFRAME_CACHE_ENTRY, cd)}")
+      false
+    } else {
+      autoEntries.keySet.removeIf(e => !cachedData.exists(_ eq e))
+      autoEntries.put(cd, CacheManager.fileReadConfs(readConf))
+      cachedData = cd +: cachedData
+      CacheManager.logCacheOperation(log"Added Dataframe cache entry:" +
+        log"${MDC(DATAFRAME_CACHE_ENTRY, cd)}")
+      true
     }
   }
 
@@ -238,6 +384,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     val matches = matchesAcrossReadModes(plan)
     uncacheByEntryCondition(
       spark,
+      CacheManager.fileRoots(plan),
       shouldRemove = matches { (entryPlan, target) =>
         if (cascade) {
           existsWithSubqueries(entryPlan)(_.sameResult(target))
@@ -256,11 +403,41 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       cascade: Boolean,
       blocking: Boolean = false): Unit = {
     val resolver = spark.sessionState.conf.resolver
-    uncacheByCondition(
-      spark,
-      isMatchedTableOrView(_, name, resolver, includeTimeTravel = true),
-      cascade,
-      blocking)
+    val isMatched = isMatchedTableOrView(_: LogicalPlan, name, resolver, includeTimeTravel = true)
+    uncacheByCondition(spark, rootsOfName(spark, name, isMatched), isMatched, cascade, blocking)
+  }
+
+  /**
+   * The roots of the table or view `name`: its catalog location, and those of the matching
+   * relations in cached plans. None when the session catalog cannot look the name up.
+   */
+  private def rootsOfName(
+      spark: SparkSession,
+      name: Seq[String],
+      isMatched: LogicalPlan => Boolean): Option[Seq[String]] = {
+    val fromCache = cachedData.flatMap { cd =>
+      (cd.plan +: subqueryPlans(cd.plan)).flatMap(_.collect {
+        case node if isMatched(node) => CacheManager.fileRoots(node)
+      })
+    }
+    val fromCatalog = try {
+      val ident = name match {
+        case Seq(table) => Some(TableIdentifier(table))
+        case Seq(db, table) => Some(TableIdentifier(table, Some(db)))
+        case Seq(catalog, db, table) => Some(TableIdentifier(table, Some(db), Some(catalog)))
+        case _ => None
+      }
+      ident.map { i =>
+        spark.sessionState.catalog.getTempViewOrPermanentTableMetadata(i)
+          .storage.locationUri.map(uri => CacheManager.rootKey(new Path(uri))).toSeq
+      }
+    } catch {
+      case NonFatal(_) => None
+    }
+    (fromCatalog +: fromCache).foldLeft(Option(Seq.empty[String])) {
+      case (Some(acc), Some(roots)) => Some(acc ++ roots)
+      case _ => None
+    }
   }
 
   private def isMatchedTableOrView(
@@ -316,6 +493,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
   private def uncacheByCondition(
       spark: SparkSession,
+      changedRoots: => Option[Seq[String]],
       isMatchedPlan: LogicalPlan => Boolean,
       cascade: Boolean,
       blocking: Boolean): Unit = {
@@ -325,7 +503,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       } else {
         isMatchedPlan
       }
-    uncacheByEntryCondition(spark, shouldRemove, _.exists(isMatchedPlan), cascade, blocking)
+    uncacheByEntryCondition(
+      spark, changedRoots, shouldRemove, _.exists(isMatchedPlan), cascade, blocking)
   }
 
   /**
@@ -334,14 +513,19 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def uncacheByEntryCondition(
       spark: SparkSession,
+      changedRoots: => Option[Seq[String]],
       shouldRemove: LogicalPlan => Boolean,
       refersToRemoved: LogicalPlan => Boolean,
       cascade: Boolean,
       blocking: Boolean): Unit = {
+    lazy val roots = changedRoots
+    noteInvalidation(roots)
     val plansToUncache = cachedData.filter(cd => shouldRemove(cd.plan))
-    this.synchronized {
+    val droppedAuto = this.synchronized {
       cachedData = cachedData.filterNot(cd => plansToUncache.exists(_ eq cd))
+      plansToUncache.filter(cd => autoEntries.remove(cd) != null)
     }
+    if (droppedAuto.nonEmpty) autoEntriesDropped(droppedAuto)
     plansToUncache.foreach { _.cachedRepresentation.cacheBuilder.clearCache(blocking) }
     CacheManager.logCacheOperation(log"Removed ${MDC(SIZE, plansToUncache.size)} Dataframe " +
       log"cache entries, with logical plans being " +
@@ -349,7 +533,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
     // Re-compile dependent cached queries after removing the cached query.
     if (!cascade) {
-      recacheByCondition(spark, cd => {
+      recacheByCondition(spark, roots, cd => {
         // If the cache buffer has already been loaded, we don't need to recompile the cached plan,
         // as it does not rely on the plan that has been uncached anymore, it will just produce
         // data from the cache buffer.
@@ -366,6 +550,68 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         !cacheAlreadyLoaded && refersToRemoved(cd.plan)
       })
     }
+  }
+
+  /**
+   * Drops `cd` from the reuse registry WITHOUT releasing its storage blocks, and returns whether
+   * it did: only an entry that is still an auto-CTE entry is dropped.
+   *
+   * The difference from `uncacheQuery` is who decides when the blocks go away. That method calls
+   * `CachedRDDBuilder.clearCache`, which unpersists immediately -- correct for
+   * `UNCACHE TABLE` / `Dataset.unpersist`, where the user asked for the data to be gone. It is
+   * wrong for an expiry policy: a `DataFrame` built earlier and not yet executed still holds the
+   * `InMemoryRelation`, and unpersisting under it turns its next `collect()` into a full
+   * recompute of a body that was already materialised.
+   *
+   * Removing the entry from `cachedData` is enough to stop NEW plans from reusing it, which is
+   * all an expiry policy needs to express. The blocks are then reclaimed by `ContextCleaner`
+   * once the last plan referencing the relation becomes unreachable (`RDD.persist` registers
+   * every cached RDD for GC-based cleanup, and `SparkContext.persistentRdds` holds them weakly)
+   * -- the same path that frees any `persist()`ed RDD nobody unpersisted. With
+   * `spark.cleaner.referenceTracking=false` they live until the application ends, again as for
+   * any other cached RDD.
+   *
+   * No `recacheByCondition` here, unlike `uncacheQuery`: that exists to re-plan cached queries
+   * built on top of data that just became invalid, and nothing became invalid.
+   */
+  private[sql] def stopReusing(cd: CachedData): Boolean = this.synchronized {
+    val owned = isAutoEntry(cd)
+    if (owned) {
+      cachedData = cachedData.filterNot(_ eq cd)
+      autoEntries.remove(cd)
+    }
+    owned
+  }
+
+  /** Uncaches `cd` if it is still an auto-CTE entry, leaving an equal user cache alone. */
+  private[sql] def uncacheAutoEntry(spark: SparkSession, cd: CachedData): Unit = {
+    // By identity: a user cache, or an auto-CTE entry read under other confs, can share the plan.
+    if (stopReusing(cd)) {
+      cd.cachedRepresentation.cacheBuilder.clearCache()
+      recacheByCondition(spark, Some(Nil), other =>
+        !other.cachedRepresentation.cacheBuilder.isCachedColumnBuffersLoaded &&
+          other.plan.exists(_.sameResult(cd.plan)))
+    }
+  }
+
+  private[sql] def isAutoEntry(cd: CachedData): Boolean =
+    autoEntries.containsKey(cd) && cachedData.exists(_ eq cd)
+
+  // A user asking to cache what an auto-CTE entry holds takes that entry over.
+  private def adoptIfCached(normalizedPlan: LogicalPlan): Boolean = {
+    val existing = lookupCachedDataInternal(normalizedPlan)
+    existing.foreach { cd =>
+      if (autoEntries.remove(cd) != null) autoEntriesDropped(Seq(cd))
+    }
+    existing.nonEmpty
+  }
+
+  private[sql] def stopReusing(plan: LogicalPlan): Int = this.synchronized {
+    val matched = cachedData.filter(cd => cd.plan.sameResult(plan))
+    if (matched.nonEmpty) {
+      cachedData = cachedData.filterNot(cd => matched.exists(_ eq cd))
+    }
+    matched.length
   }
 
   // Analyzes column statistics in the given cache data
@@ -388,7 +634,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
       existsWithSubqueries(entryPlan)(_.sameResult(target))
     }
-    recacheByCondition(spark, cd => matches(cd.plan))
+    recacheByCondition(spark, CacheManager.fileRoots(normalized), cd => matches(cd.plan))
   }
 
   /**
@@ -400,7 +646,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
       entryPlan.exists(_.sameResult(target))
     }
-    recacheByCondition(spark, cd => matches(cd.plan))
+    recacheByCondition(spark, CacheManager.fileRoots(normalized), cd => matches(cd.plan))
   }
 
   /**
@@ -411,10 +657,9 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       name: Seq[String],
       includeTimeTravel: Boolean = true): Unit = {
     val resolver = spark.sessionState.conf.resolver
-    def shouldInvalidate(entry: CachedData): Boolean = {
-      existsWithSubqueries(entry.plan)(isMatchedTableOrView(_, name, resolver, includeTimeTravel))
-    }
-    recacheByCondition(spark, shouldInvalidate)
+    val isMatched = isMatchedTableOrView(_: LogicalPlan, name, resolver, includeTimeTravel)
+    def shouldInvalidate(entry: CachedData): Boolean = existsWithSubqueries(entry.plan)(isMatched)
+    recacheByCondition(spark, rootsOfName(spark, name, isMatched), shouldInvalidate)
   }
 
   /**
@@ -488,15 +733,21 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def recacheByCondition(
       spark: SparkSession,
+      changedRoots: => Option[Seq[String]],
       condition: CachedData => Boolean): Unit = {
+    noteInvalidation(changedRoots)
     val needToRecache = cachedData.filter(condition)
-    this.synchronized {
+    val dropped = this.synchronized {
       // Remove the cache entry before creating a new ones.
       cachedData = cachedData.filterNot(cd => needToRecache.exists(_ eq cd))
+      // An auto-CTE entry is dropped, not rebuilt: a rebuilt copy is a new `CachedData` that
+      // the auto-CTE tracker cannot expire, and the next query re-creates the entry anyway.
+      needToRecache.filter(cd => autoEntries.remove(cd) != null)
     }
+    if (dropped.nonEmpty) autoEntriesDropped(dropped)
     needToRecache.foreach { cd =>
       cd.cachedRepresentation.cacheBuilder.clearCache()
-      tryRebuildCacheEntry(spark, cd).foreach { entry =>
+      if (!dropped.exists(_ eq cd)) tryRebuildCacheEntry(spark, cd).foreach { entry =>
         this.synchronized {
           if (lookupCachedDataInternal(entry.plan).nonEmpty) {
             logWarning("While recaching, data was already added to cache.")
@@ -626,13 +877,20 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       plan: LogicalPlan,
       canUse: CachedData => Boolean = _ => true,
       entries: IndexedSeq[CachedData] = cachedData): Option[CachedData] = {
-    val result = entries.find(cd => plan.sameResult(cd.plan) && canUse(cd))
+    val result = entries.find(cd => plan.sameResult(cd.plan) && canUse(cd) && readsAsHere(cd))
     if (result.isDefined) {
       CacheManager.logCacheOperation(log"Dataframe cache hit for input plan:" +
         log"\n${MDC(QUERY_PLAN, plan)} matched with cache entry:" +
         log"${MDC(DATAFRAME_CACHE_ENTRY, result.get)}")
     }
     result
+  }
+
+  // An auto-CTE entry holds rows its file scans read under the confs of the session that ran
+  // it; a session that reads those files differently must not take them for its own.
+  private def readsAsHere(cd: CachedData): Boolean = {
+    val confs = autoEntries.get(cd)
+    confs == null || confs == CacheManager.fileReadConfs(SQLConf.get)
   }
 
   // Decides whether the cached entry can be substituted into a plan being executed inside
@@ -663,8 +921,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private[sql] def useCachedData(
       plan: LogicalPlan,
-      canUse: CachedData => Boolean = _ => true): LogicalPlan =
-    useCachedEntries(plan, canUse, cachedData)
+      canUse: CachedData => Boolean = _ => true): LogicalPlan = {
+    // An auto-CTE entry holds data read under the conf of the session that ran the CTE, so a
+    // session with the feature off reads only what was cached explicitly, as it does upstream.
+    val visible =
+      if (autoEntries.isEmpty || SQLConf.get.getConf(SQLConf.AUTO_REUSED_CTE_ENABLED)) canUse
+      else (cd: CachedData) => !autoEntries.containsKey(cd) && canUse(cd)
+    useCachedEntries(plan, visible, cachedData)
+  }
 
   // `entries` is one read of the cache list, which another thread may replace meanwhile, so that
   // an entry that is used is also one that the lookup sides were protected from.
@@ -753,6 +1017,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       Collections.newSetFromMap(new IdentityHashMap[FileIndex, java.lang.Boolean])
     recacheByCondition(
       spark,
+      Some(Seq(CacheManager.rootKey(qualifiedPath))),
       entry => lookupAndRefresh(entry.plan, fs, qualifiedPath, includeTimeTravel, refreshedIndexes))
   }
 
@@ -853,6 +1118,80 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 }
 
 object CacheManager extends Logging {
+  private val MaxChangedRoots = 1024
+
+  /**
+   * A file listing taken when `CacheManager.invalidationCount` was `since`, covering `roots`
+   * (`rootKey`s). With no roots, any invalidation since then counts, not only file changes.
+   */
+  private[sql] case class Listing(since: Long, roots: Option[Seq[String]])
+
+  /** A root as compared for overlap: its path with a trailing slash, scheme and host dropped. */
+  private[sql] def rootKey(path: Path): String = {
+    val p = path.toUri.getPath
+    if (p.endsWith("/")) p else p + "/"
+  }
+
+  /** Whether one root is the other or under it. */
+  private[sql] def overlaps(a: String, b: String): Boolean = a.startsWith(b) || b.startsWith(a)
+
+  /**
+   * The roots `holder`, a `FileIndex` or a `FileTable`, lists under, if it can tell without
+   * listing: a `FileTable` gives the paths it was created with, a glob cut back to its directory,
+   * and none for a relative path.
+   */
+  private[sql] def holderRoots(holder: AnyRef): Option[Seq[String]] = try {
+    holder match {
+      case index: FileIndex => Some(index.rootPaths.map(rootKey))
+      case table: FileTable =>
+        val roots = table.specifiedPaths.map { p =>
+          val globAt = p.indexWhere(c => "{[*?\\".indexOf(c) >= 0)
+          val base = if (globAt < 0) p else p.substring(0, p.lastIndexOf('/', globAt) + 1)
+          Option.when(base.nonEmpty)(new Path(base)).filter(_.isAbsolute).map(rootKey)
+        }
+        Option.when(roots.forall(_.isDefined))(roots.flatten)
+      case _ => None
+    }
+  } catch {
+    case NonFatal(_) => None
+  }
+
+  /**
+   * The roots of the files `plan` reads, for an invalidation by that plan. Relations that do not
+   * read files from a path add none; None when a file relation cannot tell its roots.
+   */
+  private[sql] def fileRoots(plan: LogicalPlan): Option[Seq[String]] = {
+    val roots = plan.collectWithSubqueries {
+      case lr: LogicalRelation if lr.relation.isInstanceOf[HadoopFsRelation] =>
+        holderRoots(lr.relation.asInstanceOf[HadoopFsRelation].location)
+      case r: DataSourceV2Relation if r.table.isInstanceOf[FileTable] => holderRoots(r.table)
+      case s: DataSourceV2ScanRelation if s.relation.table.isInstanceOf[FileTable] =>
+        holderRoots(s.relation.table)
+      case h: HiveTableRelation =>
+        Some(h.tableMeta.storage.locationUri.map(uri => rootKey(new Path(uri))).toSeq)
+    }
+    if (roots.forall(_.isDefined)) Some(roots.flatten.flatten) else None
+  }
+
+  /**
+   * The confs a file scan reads when it runs, not when it is planned: plans that canonicalize
+   * equal still read different values under a different parse time zone, timestamp rebase mode
+   * or parser policy, and different rows when corrupt or missing files are skipped.
+   */
+  private val fileReadConfEntries: Seq[ConfigEntry[_]] = Seq(
+    SQLConf.SESSION_LOCAL_TIMEZONE,
+    SQLConf.IGNORE_CORRUPT_FILES,
+    SQLConf.IGNORE_MISSING_FILES,
+    SQLConf.LEGACY_TIME_PARSER_POLICY,
+    SQLConf.CASE_SENSITIVE,
+    SQLConf.PARQUET_REBASE_MODE_IN_READ,
+    SQLConf.PARQUET_INT96_REBASE_MODE_IN_READ,
+    SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION,
+    SQLConf.AVRO_REBASE_MODE_IN_READ)
+
+  private[sql] def fileReadConfs(conf: SQLConf): Seq[String] =
+    fileReadConfEntries.map(e => String.valueOf(conf.getConf(e)))
+
   def logCacheOperation(f: => MessageWithContext): Unit = {
     logBasedOnLevel(SQLConf.get.dataframeCacheLogLevel)(f)
   }

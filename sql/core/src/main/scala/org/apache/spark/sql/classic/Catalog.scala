@@ -875,6 +875,8 @@ class Catalog(sparkSession: SparkSession) extends catalog.Catalog with Logging {
    * @since 2.0.0
    */
   override def clearCache(): Unit = {
+    // Forget first, so an auto-CTE entry published in between is either cleared or tracked.
+    sparkSession.sharedState.forgetAutoCTEEntries()
     sparkSession.sharedState.cacheManager.clearCache()
   }
 

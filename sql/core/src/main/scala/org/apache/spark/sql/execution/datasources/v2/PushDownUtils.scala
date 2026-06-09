@@ -336,8 +336,15 @@ object PushDownUtils extends Logging {
       .filter(f => f.references.subsetOf(filterAttrs))
       .filter(isPushablePartitionFilter(_, includeSubquery = true))
       .flatMap(unwrapRuntimeFilterExpression)
-      .filterNot(_ == Literal.TrueLiteral)
+      .filterNot(isNoOpRuntimeFilter)
   }
+
+  /**
+   * Whether `f` can remove nothing: the `DynamicPruningExpression(TrueLiteral)` that
+   * `PlanDynamicPruningFilters` leaves for a DPP filter it did not plan, or `TrueLiteral` itself.
+   */
+  private[v2] def isNoOpRuntimeFilter(f: Expression): Boolean =
+    f == DynamicPruningExpression(Literal.TrueLiteral) || f == Literal.TrueLiteral
 
   /**
    * Whether `scan` gets `planInputPartitionsWithRuntimeFilters` from the default in
