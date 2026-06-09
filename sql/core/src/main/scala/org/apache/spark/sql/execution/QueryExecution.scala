@@ -217,16 +217,21 @@ class QueryExecution(
 
   private def assertSqlScriptExecuted(): Unit = sqlScriptExecuted
 
+  @volatile private var autoCteAnalyzedAt: Option[Long] = None
+
   private val lazyAnalyzed = LazyTry {
     // Execute the SQL script. Script doesn't need to go through the analyzer as Spark
     //   will run each statement as individual query.
     assertSqlScriptExecuted()
 
     try {
+      val invalidationsBefore = sparkSession.sharedState.cacheManager.invalidationCount
       val plan = executePhase(QueryPlanningTracker.ANALYSIS) {
         // We can't clone `logical` here, which will reset the `_analyzed` flag.
         analyzer.executeAndCheck(sqlScriptExecuted, tracker)
       }
+      AutoCTECacheManager.recordListings(plan, invalidationsBefore)
+      autoCteAnalyzedAt = Some(invalidationsBefore)
       tracker.setAnalyzed(plan)
       plan
     } catch {
@@ -348,8 +353,10 @@ class QueryExecution(
     executePhase(QueryPlanningTracker.OPTIMIZATION) {
       // clone the plan to avoid sharing the plan instance between different stages like analyzing,
       // optimizing and planning.
-      val plan = sparkSession.sessionState.optimizer.executeAndTrack(
-        cloneWithFreshStatefulExpressions(withCachedData), tracker)
+      val plan = AutoCTECacheManager.optimizing(autoCteAnalyzedAt) {
+        sparkSession.sessionState.optimizer.executeAndTrack(
+          cloneWithFreshStatefulExpressions(withCachedData), tracker)
+      }
       // We do not want optimized plans to be re-analyzed as literals that have been constant
       // folded and such can cause issues during analysis. While `clone` should maintain the
       // `analyzed` state of the LogicalPlan, we set the plan as analyzed here as well out of
