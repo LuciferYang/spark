@@ -123,6 +123,9 @@ abstract class FileTable(
 
   override def properties: util.Map[String, String] = options.asCaseSensitiveMap
 
+  /** The paths this table was created with, possibly globs, without listing or resolving them. */
+  private[sql] def specifiedPaths: Seq[String] = paths
+
   override def capabilities: java.util.Set[TableCapability] =
     if (supportsScanMerging && hasStrictFileReads) {
       FileTable.CAPABILITIES_WITH_SCAN_MERGING
