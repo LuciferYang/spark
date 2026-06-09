@@ -21,12 +21,14 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, DynamicPruningSubquery, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, FORCE_SKIP_INLINE_CTE_DEF,
-  PLAN_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, DYNAMIC_PRUNING_SUBQUERY,
+  FORCE_SKIP_INLINE_CTE_DEF, PLAN_EXPRESSION}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -68,6 +70,15 @@ import org.apache.spark.sql.internal.SQLConf
  */
 object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
 
+  /**
+   * Set by `ReplaceCTERefWithCache` on a def it declined to cache only because the body is
+   * larger than `spark.sql.auto.cte.cache.maxBodySizeBytes`. For such a body the extra
+   * round-robin shuffle this rule adds is not a saving: writing and re-reading it costs more
+   * than recomputing the body at each reference, which is what the size cap decided the body
+   * is too big to be worth paying once.
+   */
+  val SKIP_EXTRA_REPARTITION = TreeNodeTag[Unit]("skipExtraRepartitionForOversizedCTE")
+
   override def apply(plan: LogicalPlan): LogicalPlan = plan match {
     case _: Subquery => plan
     case _ =>
@@ -99,7 +110,7 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
       twins: Set[Long],
       keepSealed: Set[Long]): (LogicalPlan, LoweringContext) = {
     val (sealedIds, copies, unsealable) = sealedDefinitions(plan, twins, keepSealed)
-    val ctx = new LoweringContext(sealedIds, copies, unsealable)
+    val ctx = new LoweringContext(sealedIds, copies, unsealable, renumberedDefinitions(plan))
     (replaceWithRepartition(plan, mutable.HashMap.empty[Long, LogicalPlan], ctx), ctx)
   }
 
@@ -238,7 +249,8 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
   private class LoweringContext(
       val sealedIds: Set[Long],
       copies: Map[Long, Int],
-      unsealable: Set[Long]) {
+      unsealable: Set[Long],
+      val renumbered: Set[Long]) {
     private val idByBody = mutable.HashMap.empty[LogicalPlan, Long]
     // The plan-reuse id each sealed definition's root was given.
     private val idByDef = mutable.HashMap.empty[Long, Long]
@@ -362,7 +374,14 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
    * already repartitions or hosts a merged scalar subquery.
    */
   private def plainLowering(cteDef: CTERelationDef, inlined: LogicalPlan): LogicalPlan = {
-    if (canSkipExtraRepartition(inlined) || cteDef.underSubquery) {
+    if (canSkipExtraRepartition(inlined) ||
+        cteDef.underSubquery ||
+        cteDef.getTagValue(SKIP_EXTRA_REPARTITION).isDefined) {
+      // The body already repartitions, hosts a merged scalar subquery, or was tagged by
+      // `ReplaceCTERefWithCache` as declined only because it is larger than
+      // `spark.sql.auto.cte.cache.maxBodySizeBytes`. For such a body the extra round-robin
+      // shuffle is not a saving: writing and re-reading it costs more than recomputing the body
+      // at each reference, which is what the size cap decided the body is too big to pay once.
       inlined
     } else {
       RepartitionByExpression(Seq.empty, inlined, None)
@@ -473,13 +492,74 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
     }
   }
 
+  /** The definitions read by a reference that the `CTERelationRef` branch renumbers. */
+  private def renumberedDefinitions(plan: LogicalPlan): Set[Long] = {
+    val outputs = plan.collectWithSubqueries {
+      case d: CTERelationDef => d.id -> d.outputSet
+    }.toMap
+    plan.collectWithSubqueries {
+      case r: CTERelationRef if outputs.get(r.cteId).exists(_ != r.outputSet) => r.cteId
+    }.toSet
+  }
+
+  /**
+   * Drop `DynamicPruningSubquery` from a CTE body that is about to be copied or re-analyzed.
+   *
+   * Two callers, two independent reasons, same answer.
+   *
+   * `ReplaceCTERefWithCache` calls it because `CacheManager.cacheQuery` re-runs
+   * `sessionState.executePlan` on the body alone, and a `DynamicPruningSubquery` whose
+   * `buildQuery` lives in the OUTER query cannot satisfy `resolved` out of that context, so
+   * `CheckAnalysis` fails the whole query with `INTERNAL_ERROR: Found the unresolved operator`.
+   * Refusing to cache is not an alternative there: `InlineCTE` has already declined to inline the
+   * def, and it could not have decided otherwise because `PartitionPruning` runs after
+   * `Batch("Inline CTE")`.
+   *
+   * This rule calls it because `DeduplicateRelations` copies the body:
+   *
+   * `DeduplicateRelations` renumbers the attributes of the copy it produces, including the ones
+   * `DynamicPruningSubquery.buildQuery` outputs, but it does not rewrite `buildKeys` -- and
+   * `DynamicPruningSubquery.resolved` requires
+   * `buildKeys.forall(_.references.subsetOf(buildQuery.outputSet))`. The copy is therefore
+   * unresolved and the batch fails with `PLAN_VALIDATION_FAILED_RULE_IN_BATCH`. Measured on
+   * TPC-DS q14a: `buildKeys refs = d_date_sk#74` against `buildQuery out = d_date_sk#3871`.
+   *
+   * The crash needs a def to reach this rule with at least one reference whose `outputSet` does
+   * not match the def's. With stock `InlineCTE` that takes a non-deterministic multi-reference
+   * body, so it was rare; auto-CTE caching reaches it whenever `ReplaceCTERefWithCache` declines
+   * a def that `InlineCTE` kept -- for example `spark.sql.auto.cte.cache.storageLevel=NONE`, or
+   * a body over `spark.sql.auto.cte.cache.maxBodySizeBytes`.
+   *
+   * Replacing only `DynamicPruningSubquery` is safe: it is a pure partition-pruning hint whose
+   * `buildQuery` lives in the outer query, so dropping it widens the scan the copy performs
+   * without changing which rows the body produces. A bare `DynamicPruningExpression` must NOT be
+   * touched -- it can wrap a real user conjunct, and dropping that would change results.
+   */
+  private[sql] def stripDynamicPruning(plan: LogicalPlan): LogicalPlan = {
+    if (!plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
+      plan
+    } else {
+      // `transformAllExpressionsWithSubqueries`, not the plain variant: the guard above sees
+      // into subquery plans (`PlanExpression.treePatternBits` unions its inner plan's bits) and
+      // a DPP nested inside a scalar subquery must be stripped too, or it survives and keeps
+      // the copy unresolved.
+      plan.transformAllExpressionsWithSubqueries {
+        case _: DynamicPruningSubquery => TrueLiteral
+      }
+    }
+  }
+
   private def replaceWithRepartition(
       plan: LogicalPlan,
       cteMap: mutable.HashMap[Long, LogicalPlan],
       ctx: LoweringContext): LogicalPlan = plan match {
     case WithCTE(child, cteDefs) =>
       cteDefs.foreach { cteDef =>
-        val inlined = replaceWithRepartition(cteDef.child, cteMap, ctx)
+        // Every reference has to read the same body: one copy with `DynamicPruningSubquery` and
+        // one without no longer canonicalize equal, so the copies lose exchange reuse and a sealed
+        // definition fails `validateCTEReuseRelations`.
+        val body = replaceWithRepartition(cteDef.child, cteMap, ctx)
+        val inlined = if (ctx.renumbered.contains(cteDef.id)) stripDynamicPruning(body) else body
         val lowered = lower(cteDef, inlined, ctx)
         ctx.recordLowering(cteDef.id, lowered)
         cteMap.put(cteDef.id, lowered)
@@ -494,7 +574,10 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
       if (ref.outputSet == cteDefPlan.outputSet) {
         cteDefPlan
       } else {
-        val ctePlan = DeduplicateRelations.deduplicateRight(cteDefPlan, cteDefPlan)
+        // Already stripped for a definition in `ctx.renumbered`; kept for one that only becomes
+        // a mismatch after lowering, so the renumbered copy never strands `buildKeys`.
+        val stripped = stripDynamicPruning(cteDefPlan)
+        val ctePlan = DeduplicateRelations.deduplicateRight(stripped, stripped)
         val projectList = ref.output.zip(ctePlan.output).map { case (tgtAttr, srcAttr) =>
           Alias(srcAttr, tgtAttr.name)(exprId = tgtAttr.exprId)
         }
