@@ -87,6 +87,11 @@ trait PlanStabilitySuite extends DisableAdaptiveExecutionSuite {
   def goldenFilePath: String
 
   private val approvedAnsiPlans: Seq[String] = Seq(
+    "q4.sf100",
+    "q14a.sf100",
+    "q23a.sf100",
+    "q23b.sf100",
+    "q67a.sf100",
     "q83",
     "q83.sf100"
   )
