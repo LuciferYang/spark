@@ -43,7 +43,9 @@ class ClientDatasetSuite extends ConnectFunSuite {
   private def newSparkSession(): SparkSession = {
     val client = SparkConnectClient(
       InProcessChannelBuilder.forName(getClass.getName).directExecutor().build())
-    new SparkSession(client, planIdGenerator = new AtomicLong)
+    val session = new SparkSession(client, planIdGenerator = new AtomicLong)
+    session.releaseSessionOnClose = false
+    session
   }
 
   private def startDummyServer(): Unit = {
@@ -62,9 +64,17 @@ class ClientDatasetSuite extends ConnectFunSuite {
   }
 
   override def afterEach(): Unit = {
-    if (server != null) {
-      server.shutdownNow()
-      assert(server.awaitTermination(5, TimeUnit.SECONDS), "server failed to shutdown")
+    try {
+      if (ss != null) {
+        ss.close()
+        ss = null
+      }
+    } finally {
+      if (server != null) {
+        server.shutdownNow()
+        assert(server.awaitTermination(5, TimeUnit.SECONDS), "server failed to shutdown")
+        server = null
+      }
     }
   }
 
@@ -237,8 +247,7 @@ class ClientDatasetSuite extends ConnectFunSuite {
   }
 
   test("serialize as null") {
-    val session = newSparkSession()
-    val ds = session.range(10)
+    val ds = ss.range(10)
     val bytes = SparkSerDeUtils.serialize(ds)
     assert(SparkSerDeUtils.deserialize[Dataset[Long]](bytes) == null)
   }

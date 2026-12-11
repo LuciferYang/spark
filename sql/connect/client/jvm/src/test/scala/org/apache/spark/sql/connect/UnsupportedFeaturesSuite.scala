@@ -28,7 +28,24 @@ import org.apache.spark.sql.types.StructType
  * Test suite that test the errors thrown when using unsupported features.
  */
 class UnsupportedFeaturesSuite extends ConnectFunSuite {
-  private def session = SparkSession.builder().getOrCreate()
+  private var session: SparkSession = _
+
+  override protected def beforeAll(): Unit = {
+    super.beforeAll()
+    session = SparkSession.builder().create()
+    session.releaseSessionOnClose = false
+  }
+
+  override protected def afterAll(): Unit = {
+    try {
+      if (session != null) {
+        session.close()
+        session = null
+      }
+    } finally {
+      super.afterAll()
+    }
+  }
 
   private def testUnsupportedFeature(name: String, errorCode: String)(
       f: SparkSession => Any): Unit = {

@@ -23,9 +23,10 @@ import java.util.concurrent.{CountDownLatch, Executor, TimeUnit}
 import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import com.google.protobuf.{Any => PAny, StringValue}
-import io.grpc.{CallCredentials, CallOptions, Channel, ClientCall, ClientInterceptor, Metadata, MethodDescriptor, Server, ServerCall, ServerCallHandler, ServerInterceptor, Status, StatusRuntimeException}
+import io.grpc.{CallCredentials, CallOptions, Channel, ClientCall, ClientInterceptor, ManagedChannel, Metadata, MethodDescriptor, Server, ServerCall, ServerCallHandler, ServerInterceptor, Status, StatusRuntimeException}
 import io.grpc.netty.NettyServerBuilder
 import io.grpc.stub.StreamObserver
 import org.scalatest.concurrent.Eventually
@@ -69,13 +70,15 @@ class SparkConnectClientSuite extends ConnectFunSuite {
   }
 
   override def afterEach(): Unit = {
-    if (server != null) {
-      server.shutdownNow()
-      assert(server.awaitTermination(5, TimeUnit.SECONDS), "server failed to shutdown")
-    }
-
-    if (client != null) {
-      client.shutdown()
+    try {
+      if (client != null) {
+        client.shutdown()
+      }
+    } finally {
+      if (server != null) {
+        server.shutdownNow()
+        assert(server.awaitTermination(5, TimeUnit.SECONDS), "server failed to shutdown")
+      }
     }
   }
 
@@ -225,6 +228,12 @@ class SparkConnectClientSuite extends ConnectFunSuite {
     }
   }
 
+  private def withSparkSession(session: SparkSession)(f: SparkSession => Unit): Unit = {
+    // The dummy server does not implement ReleaseSession.
+    session.releaseSessionOnClose = false
+    Using.resource(session)(f)
+  }
+
   test("Test connection") {
     testClientConnection { testPort => SparkConnectClient.builder().port(testPort).build() }
   }
@@ -255,13 +264,15 @@ class SparkConnectClientSuite extends ConnectFunSuite {
     startDummyServer(0)
 
     withEnvs("SPARK_REMOTE" -> s"sc://localhost:${server.getPort}") {
-      val session = SparkSession.builder().create()
-      val df = session.range(10)
-      df.analyze // Trigger RPC
-      assert(df.plan === service.getAndClearLatestInputPlan())
+      withSparkSession(SparkSession.builder().create()) { session =>
+        val df = session.range(10)
+        df.analyze // Trigger RPC
+        assert(df.plan === service.getAndClearLatestInputPlan())
 
-      val session2 = SparkSession.builder().create()
-      assert(session != session2)
+        withSparkSession(SparkSession.builder().create()) { session2 =>
+          assert(session != session2)
+        }
+      }
     }
   }
 
@@ -269,14 +280,22 @@ class SparkConnectClientSuite extends ConnectFunSuite {
     startDummyServer(0)
 
     withEnvs("SPARK_REMOTE" -> s"sc://localhost:${server.getPort}") {
-      val session = SparkSession.builder().getOrCreate()
+      val builder = SparkSession.builder()
+      withSparkSession(builder.getOrCreate()) { session =>
+        val df = session.range(10)
+        df.analyze // Trigger RPC
+        assert(df.plan === service.getAndClearLatestInputPlan())
 
-      val df = session.range(10)
-      df.analyze // Trigger RPC
-      assert(df.plan === service.getAndClearLatestInputPlan())
-
-      val session2 = SparkSession.builder().getOrCreate()
-      assert(session === session2)
+        val session2 = SparkSession.builder().getOrCreate()
+        try {
+          assert(session === session2)
+        } finally {
+          if (session2 ne session) {
+            session2.releaseSessionOnClose = false
+            session2.close()
+          }
+        }
+      }
     }
   }
 
@@ -285,12 +304,12 @@ class SparkConnectClientSuite extends ConnectFunSuite {
     val incorrectUrl = s"sc://localhost:${server.getPort + 1}"
 
     withEnvs("SPARK_REMOTE" -> incorrectUrl) {
-      val session =
-        SparkSession.builder().remote(s"sc://localhost:${server.getPort}").getOrCreate()
-
-      val df = session.range(10)
-      df.analyze // Trigger RPC
-      assert(df.plan === service.getAndClearLatestInputPlan())
+      val builder = SparkSession.builder().remote(s"sc://localhost:${server.getPort}")
+      withSparkSession(builder.getOrCreate()) { session =>
+        val df = session.range(10)
+        df.analyze // Trigger RPC
+        assert(df.plan === service.getAndClearLatestInputPlan())
+      }
     }
   }
 
@@ -611,7 +630,11 @@ class SparkConnectClientSuite extends ConnectFunSuite {
 
   private def checkTestPack(testPack: TestPackURI): Unit = {
     val client = SparkConnectClient.builder().connectionString(testPack.connectionString).build()
-    testPack.extraChecks(client)
+    try {
+      testPack.extraChecks(client)
+    } finally {
+      client.shutdown()
+    }
   }
 
   URIs.foreach { testPack =>
@@ -740,8 +763,13 @@ class SparkConnectClientSuite extends ConnectFunSuite {
 
   private val INVALID_HOST = "host.invalid"
 
-  private def createUnresolvableHostChannel = {
-    SparkConnectClient.Configuration(host = INVALID_HOST).createChannel()
+  private def withUnresolvableHostChannel(f: ManagedChannel => Unit): Unit = {
+    val channel = SparkConnectClient.Configuration(host = INVALID_HOST).createChannel()
+    try {
+      f(channel)
+    } finally {
+      channel.shutdownNow()
+    }
   }
 
   private def assertContainsUnavailable(t: Throwable) = {
@@ -751,73 +779,76 @@ class SparkConnectClientSuite extends ConnectFunSuite {
   test("GRPC stub unary call throws error immediately") {
     // Spark Connect error retry handling depends on the error being returned from the unary
     // call immediately.
-    val channel = createUnresolvableHostChannel
-    val stub = proto.SparkConnectServiceGrpc.newBlockingStub(channel)
-    // The request is invalid, but it shouldn't even reach the server.
-    val request = proto.AnalyzePlanRequest.newBuilder().build()
+    withUnresolvableHostChannel { channel =>
+      val stub = proto.SparkConnectServiceGrpc.newBlockingStub(channel)
+      // The request is invalid, but it shouldn't even reach the server.
+      val request = proto.AnalyzePlanRequest.newBuilder().build()
 
-    // calling unary call immediately throws connection exception
-    val ex = intercept[StatusRuntimeException] {
-      stub.analyzePlan(request)
+      // calling unary call immediately throws connection exception
+      val ex = intercept[StatusRuntimeException] {
+        stub.analyzePlan(request)
+      }
+      assertContainsUnavailable(ex)
     }
-    assertContainsUnavailable(ex)
   }
 
   test("GRPC stub server streaming call throws error on first next() / hasNext()") {
     // Spark Connect error retry handling depends on the error being returned from the response
     // iterator and not immediately upon iterator creation.
-    val channel = createUnresolvableHostChannel
-    val stub = proto.SparkConnectServiceGrpc.newBlockingStub(channel)
-    // The request is invalid, but it shouldn't even reach the server.
-    val request = proto.ExecutePlanRequest.newBuilder().build()
+    withUnresolvableHostChannel { channel =>
+      val stub = proto.SparkConnectServiceGrpc.newBlockingStub(channel)
+      // The request is invalid, but it shouldn't even reach the server.
+      val request = proto.ExecutePlanRequest.newBuilder().build()
 
-    // creating the iterator doesn't throw exception
-    val iter = stub.executePlan(request)
-    // error is thrown only when the iterator is open.
-    val ex = intercept[StatusRuntimeException] {
-      iter.hasNext()
+      // creating the iterator doesn't throw exception
+      val iter = stub.executePlan(request)
+      // error is thrown only when the iterator is open.
+      val ex = intercept[StatusRuntimeException] {
+        iter.hasNext()
+      }
+      assertContainsUnavailable(ex)
     }
-    assertContainsUnavailable(ex)
   }
 
   test("GRPC stub client streaming call throws error on first client request sent") {
     // Spark Connect error retry handling depends on the error being returned from the response
     // iterator and not immediately upon iterator creation or request being sent.
-    val channel = createUnresolvableHostChannel
-    val stub = proto.SparkConnectServiceGrpc.newStub(channel)
+    withUnresolvableHostChannel { channel =>
+      val stub = proto.SparkConnectServiceGrpc.newStub(channel)
 
-    var onNextResponse: Option[proto.AddArtifactsResponse] = None
-    var onErrorThrowable: Option[Throwable] = None
-    var onCompletedCalled: Boolean = false
+      var onNextResponse: Option[proto.AddArtifactsResponse] = None
+      var onErrorThrowable: Option[Throwable] = None
+      var onCompletedCalled: Boolean = false
 
-    val responseObserver = new StreamObserver[proto.AddArtifactsResponse] {
-      override def onNext(value: proto.AddArtifactsResponse): Unit = {
-        onNextResponse = Some(value)
+      val responseObserver = new StreamObserver[proto.AddArtifactsResponse] {
+        override def onNext(value: proto.AddArtifactsResponse): Unit = {
+          onNextResponse = Some(value)
+        }
+
+        override def onError(t: Throwable): Unit = {
+          onErrorThrowable = Some(t)
+        }
+
+        override def onCompleted(): Unit = {
+          onCompletedCalled = false
+        }
       }
 
-      override def onError(t: Throwable): Unit = {
-        onErrorThrowable = Some(t)
+      // calling client streaming call doesn't throw exception
+      val observer = stub.addArtifacts(responseObserver)
+
+      // but exception will get returned on the responseObserver.
+      Eventually.eventually(timeout(30.seconds)) {
+        assert(onNextResponse == None)
+        assert(onErrorThrowable.isDefined)
+        assertContainsUnavailable(onErrorThrowable.get)
+        assert(onCompletedCalled == false)
       }
 
-      override def onCompleted(): Unit = {
-        onCompletedCalled = false
-      }
+      // despite that, requests can be sent to the request observer without error being thrown.
+      observer.onNext(proto.AddArtifactsRequest.newBuilder().build())
+      observer.onCompleted()
     }
-
-    // calling client streaming call doesn't throw exception
-    val observer = stub.addArtifacts(responseObserver)
-
-    // but exception will get returned on the responseObserver.
-    Eventually.eventually(timeout(30.seconds)) {
-      assert(onNextResponse == None)
-      assert(onErrorThrowable.isDefined)
-      assertContainsUnavailable(onErrorThrowable.get)
-      assert(onCompletedCalled == false)
-    }
-
-    // despite that, requests can be sent to the request observer without error being thrown.
-    observer.onNext(proto.AddArtifactsRequest.newBuilder().build())
-    observer.onCompleted()
   }
 
   test("getOperationStatuses returns operation statuses for requested IDs") {
@@ -1084,6 +1115,7 @@ class SparkConnectClientSuite extends ConnectFunSuite {
 
     headerInterceptor.headers = None // Reset captured headers.
 
+    client.shutdown()
     client = buildClientWithHeader(asciiKeyName, base64EncodedValue)
     client.execute(plan)
 

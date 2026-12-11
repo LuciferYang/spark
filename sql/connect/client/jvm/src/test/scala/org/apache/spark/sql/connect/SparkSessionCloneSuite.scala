@@ -19,6 +19,8 @@ package org.apache.spark.sql.connect
 
 import java.util.UUID
 
+import scala.util.Using
+
 import org.apache.spark.sql.connect.test.{ConnectFunSuite, RemoteSparkSession}
 
 class SparkSessionCloneSuite extends ConnectFunSuite with RemoteSparkSession {
@@ -26,31 +28,31 @@ class SparkSessionCloneSuite extends ConnectFunSuite with RemoteSparkSession {
   test("cloneSession() creates independent session with auto-generated ID") {
     spark.sql("SET spark.test.original = 'value1'")
 
-    val clonedSession = spark.cloneSession()
+    Using.resource(spark.cloneSession()) { clonedSession =>
+      // Sessions should have different IDs
+      assert(spark.sessionId !== clonedSession.sessionId)
 
-    // Sessions should have different IDs
-    assert(spark.sessionId !== clonedSession.sessionId)
+      // Modify original session setting
+      spark.sql("SET spark.test.original = 'modified_original'")
 
-    // Modify original session setting
-    spark.sql("SET spark.test.original = 'modified_original'")
+      // Verify original session has the modified value
+      val originalFinal = spark.sql("SET spark.test.original").collect().head.getString(1)
+      assert(originalFinal === "'modified_original'")
 
-    // Verify original session has the modified value
-    val originalFinal = spark.sql("SET spark.test.original").collect().head.getString(1)
-    assert(originalFinal === "'modified_original'")
-
-    // Verify cloned session retains the original value
-    val clonedValue = clonedSession.sql("SET spark.test.original").collect().head.getString(1)
-    assert(clonedValue === "'value1'")
+      // Verify cloned session retains the original value
+      val clonedValue = clonedSession.sql("SET spark.test.original").collect().head.getString(1)
+      assert(clonedValue === "'value1'")
+    }
   }
 
   test("cloneSession(sessionId) creates session with specified ID") {
     val customSessionId = UUID.randomUUID().toString
 
-    val clonedSession = spark.cloneSession(customSessionId)
-
-    // Verify the cloned session has the specified ID
-    assert(clonedSession.sessionId === customSessionId)
-    assert(spark.sessionId !== clonedSession.sessionId)
+    Using.resource(spark.cloneSession(customSessionId)) { clonedSession =>
+      // Verify the cloned session has the specified ID
+      assert(clonedSession.sessionId === customSessionId)
+      assert(spark.sessionId !== clonedSession.sessionId)
+    }
   }
 
   test("invalid session ID format throws exception") {

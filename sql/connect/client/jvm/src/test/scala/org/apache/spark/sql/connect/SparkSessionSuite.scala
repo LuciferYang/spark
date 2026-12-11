@@ -65,6 +65,23 @@ class SparkSessionSuite extends ConnectFunSuite {
     }
   }
 
+  test("getOrCreate replaces a closed session") {
+    val builder = SparkSession.builder().remote(connectionString1)
+    val closedSession = builder.getOrCreate()
+    closeSession(closedSession)
+
+    val replacement = builder.getOrCreate()
+    try {
+      assert(replacement ne closedSession)
+      assert(!replacement.client.channel.isShutdown)
+
+      closeSession(closedSession)
+      assert(builder.getOrCreate() eq replacement)
+    } finally {
+      closeSession(replacement)
+    }
+  }
+
   test("create") {
     val session1 = SparkSession.builder().remote(connectionString1).create()
     val session2 = SparkSession.builder().remote(connectionString1).create()
@@ -272,7 +289,11 @@ class SparkSessionSuite extends ConnectFunSuite {
 
   test("serialize as null") {
     val session = SparkSession.builder().create()
-    val bytes = SparkSerDeUtils.serialize(session)
-    assert(SparkSerDeUtils.deserialize[SparkSession](bytes) == null)
+    try {
+      val bytes = SparkSerDeUtils.serialize(session)
+      assert(SparkSerDeUtils.deserialize[SparkSession](bytes) == null)
+    } finally {
+      closeSession(session)
+    }
   }
 }

@@ -41,6 +41,18 @@ class SQLImplicitsTestSuite extends ConnectFunSuite {
     super.beforeAll()
     val client = SparkConnectClient(InProcessChannelBuilder.forName("/dev/null").build())
     session = new SparkSession(client, planIdGenerator = new AtomicLong)
+    session.releaseSessionOnClose = false
+  }
+
+  override protected def afterAll(): Unit = {
+    try {
+      if (session != null) {
+        session.close()
+        session = null
+      }
+    } finally {
+      super.afterAll()
+    }
   }
 
   test("column resolution") {

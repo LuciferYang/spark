@@ -21,7 +21,7 @@ import java.util.concurrent.Executors
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, ExecutionContextExecutor, Future}
 import scala.concurrent.duration._
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Using}
 
 import org.scalatest.concurrent.Eventually._
 
@@ -367,47 +367,56 @@ class SparkSessionE2ESuite extends ConnectFunSuite with RemoteSparkSession {
 
   test("option propagation") {
     val remote = s"sc://localhost:$serverPort"
-    val session1 = SparkSession
+    val builder = SparkSession
       .builder()
       .remote(remote)
       .config("foo", 12L)
       .config("bar", value = true)
       .config("bob", 12.0)
       .config("heading", "north")
-      .getOrCreate()
-    assert(session1.conf.get("foo") == "12")
-    assert(session1.conf.get("bar") == "true")
-    assert(session1.conf.get("bob") == String.valueOf(12.0))
-    assert(session1.conf.get("heading") == "north")
 
-    // Check if new options are applied to an existing session.
-    val session2 = SparkSession
-      .builder()
-      .remote(remote)
-      .config("heading", "south")
-      .getOrCreate()
-    assert(session2 == session1)
-    assert(session2.conf.get("heading") == "south")
+    Using.resource(builder.getOrCreate()) { session1 =>
+      assert(session1.conf.get("foo") == "12")
+      assert(session1.conf.get("bar") == "true")
+      assert(session1.conf.get("bob") == String.valueOf(12.0))
+      assert(session1.conf.get("heading") == "north")
 
-    // Create a completely different session, confs are not support to leak.
-    val session3 = SparkSession
-      .builder()
-      .remote(remote)
-      .config(Map("foo" -> "13", "baar" -> "false", "heading" -> "east"))
-      .create()
-    assert(session3 != session1)
-    assert(session3.conf.get("foo") == "13")
-    assert(session3.conf.get("baar") == "false")
-    assert(session3.conf.getOption("bob").isEmpty)
-    assert(session3.conf.get("heading") == "east")
-
-    // Try to set a static conf.
-    intercept[Exception] {
-      SparkSession
+      // Check if new options are applied to an existing session.
+      val session2 = SparkSession
         .builder()
         .remote(remote)
-        .config("spark.sql.globalTempDatabase", "not_gonna_happen")
-        .create()
+        .config("heading", "south")
+        .getOrCreate()
+      try {
+        assert(session2 == session1)
+        assert(session2.conf.get("heading") == "south")
+      } finally {
+        if (session2 ne session1) {
+          session2.close()
+        }
+      }
+
+      // Check that a new session has independent configuration.
+      val newSessionBuilder = SparkSession
+        .builder()
+        .remote(remote)
+        .config(Map("foo" -> "13", "baar" -> "false", "heading" -> "east"))
+      Using.resource(newSessionBuilder.create()) { session3 =>
+        assert(session3 != session1)
+        assert(session3.conf.get("foo") == "13")
+        assert(session3.conf.get("baar") == "false")
+        assert(session3.conf.getOption("bob").isEmpty)
+        assert(session3.conf.get("heading") == "east")
+
+        // Keep the client owned by session3 when create() fails to apply the static config.
+        intercept[Exception] {
+          SparkSession
+            .builder()
+            .client(session3.client)
+            .config("spark.sql.globalTempDatabase", "not_gonna_happen")
+            .create()
+        }
+      }
     }
   }
 
@@ -434,37 +443,31 @@ class SparkSessionE2ESuite extends ConnectFunSuite with RemoteSparkSession {
     SparkSession.clearDefaultSession()
     SparkSession.clearActiveSession()
 
-    val session1 = SparkSession
-      .builder()
-      .remote(remote)
-      .getOrCreate()
+    Using.resource(SparkSession.builder().remote(remote).getOrCreate()) { session1 =>
+      assert(session1 eq SparkSession.getActiveSession.get)
+      assert(session1 eq SparkSession.getDefaultSession.get)
+      assert(session1.range(3).collect().length == 3)
 
-    assert(session1 eq SparkSession.getActiveSession.get)
-    assert(session1 eq SparkSession.getDefaultSession.get)
-    assert(session1.range(3).collect().length == 3)
+      session1.client.hijackServerSideSessionIdForTesting("-testing")
 
-    session1.client.hijackServerSideSessionIdForTesting("-testing")
+      val e = intercept[SparkException] {
+        session1.range(3).analyze
+      }
 
-    val e = intercept[SparkException] {
-      session1.range(3).analyze
+      assert(e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]"))
+      assert(e.getSqlState == "08003")
+      assert(!session1.client.isSessionValid)
+      assert(SparkSession.getActiveSession.isEmpty)
+      assert(SparkSession.getDefaultSession.isEmpty)
+
+      Using.resource(SparkSession.builder().remote(remote).getOrCreate()) { session2 =>
+        assert(session1 ne session2)
+        assert(session2.client.isSessionValid)
+        assert(session2 eq SparkSession.getActiveSession.get)
+        assert(session2 eq SparkSession.getDefaultSession.get)
+        assert(session2.range(3).collect().length == 3)
+      }
     }
-
-    assert(e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]"))
-    assert(e.getSqlState == "08003")
-    assert(!session1.client.isSessionValid)
-    assert(SparkSession.getActiveSession.isEmpty)
-    assert(SparkSession.getDefaultSession.isEmpty)
-
-    val session2 = SparkSession
-      .builder()
-      .remote(remote)
-      .getOrCreate()
-
-    assert(session1 ne session2)
-    assert(session2.client.isSessionValid)
-    assert(session2 eq SparkSession.getActiveSession.get)
-    assert(session2 eq SparkSession.getDefaultSession.get)
-    assert(session2.range(3).collect().length == 3)
   }
 
   test("SPARK-48810: session.stop should not throw when the session is invalid") {

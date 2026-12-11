@@ -19,7 +19,7 @@ package org.apache.spark.sql.connect
 import java.io.File
 import java.nio.file.Files
 
-import scala.util.Properties
+import scala.util.{Properties, Using}
 
 import com.google.protobuf.ByteString
 
@@ -78,32 +78,33 @@ class UDFClassLoadingE2ESuite extends ConnectFunSuite with RemoteSparkSession {
 
   test("update class loader after stubbing: new session") {
     // Session1 should stub the missing class, but fail to call methods on it
-    val session1 = spark.newSession()
+    Using.resource(spark.newSession()) { session1 =>
+      assert(
+        intercept[Exception] {
+          registerUdf(session1)
+        }.getMessage.contains(
+          "java.lang.NoSuchMethodException: org.apache.spark.sql.connect.client.StubClassDummyUdf"))
 
-    assert(
-      intercept[Exception] {
-        registerUdf(session1)
-      }.getMessage.contains(
-        "java.lang.NoSuchMethodException: org.apache.spark.sql.connect.client.StubClassDummyUdf"))
-
-    // Session2 uses the real class
-    val session2 = spark.newSession()
-    session2.addArtifact(udfJar.toURI)
-    registerUdf(session2)
+      // Session2 uses the real class
+      Using.resource(spark.newSession()) { session2 =>
+        session2.addArtifact(udfJar.toURI)
+        registerUdf(session2)
+      }
+    }
   }
 
   test("update class loader after stubbing: same session") {
     // Session should stub the missing class, but fail to call methods on it
-    val session = spark.newSession()
+    Using.resource(spark.newSession()) { session =>
+      assert(
+        intercept[Exception] {
+          registerUdf(session)
+        }.getMessage.contains(
+          "java.lang.NoSuchMethodException: org.apache.spark.sql.connect.client.StubClassDummyUdf"))
 
-    assert(
-      intercept[Exception] {
-        registerUdf(session)
-      }.getMessage.contains(
-        "java.lang.NoSuchMethodException: org.apache.spark.sql.connect.client.StubClassDummyUdf"))
-
-    // Session uses the real class
-    session.addArtifact(udfJar.toURI)
-    registerUdf(session)
+      // Session uses the real class
+      session.addArtifact(udfJar.toURI)
+      registerUdf(session)
+    }
   }
 }

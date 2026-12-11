@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import io.grpc.{CallOptions, Channel, ClientCall, ClientInterceptor, ForwardingClientCall, ForwardingClientCallListener, MethodDescriptor}
 import org.apache.commons.io.output.TeeOutputStream
@@ -1263,8 +1264,10 @@ class ClientE2ETestSuite
 
   test("SparkSession newSession") {
     val oldId = spark.sql("SELECT 1").analyze.getSessionId
-    val newId = spark.newSession().sql("SELECT 1").analyze.getSessionId
-    assert(oldId != newId)
+    Using.resource(spark.newSession()) { session =>
+      val newId = session.sql("SELECT 1").analyze.getSessionId
+      assert(oldId != newId)
+    }
   }
 
   test("createDataFrame from complex type schema") {
@@ -2157,25 +2160,19 @@ class ClientE2ETestSuite
         // Create interceptor to capture chunk information
         val arrowBatchInterceptor = new ArrowBatchInterceptor()
 
+        val session = createSparkSession(
+          _.preferredArrowChunkSize(preferredChunkSizeOpt).interceptor(arrowBatchInterceptor))
         try {
-          // Set preferred chunk size if specified and add interceptor
-          preferredChunkSizeOpt match {
-            case Some(size) =>
-              spark = createSparkSession(
-                _.preferredArrowChunkSize(Some(size)).interceptor(arrowBatchInterceptor))
-            case None =>
-              spark = createSparkSession(_.interceptor(arrowBatchInterceptor))
-          }
           // Set server max chunk size if specified
           maxChunkSizeOpt.foreach { size =>
-            spark.conf.set("spark.connect.session.resultChunking.maxChunkSize", size.toString)
+            session.conf.set("spark.connect.session.resultChunking.maxChunkSize", size.toString)
           }
 
           val sqlQuery =
             "select id, CAST(id + 0.5 AS DOUBLE) as double_val from range(0, 2000, 1, 4)"
 
           // Execute the query using withResult to access SparkResult object
-          spark.sql(sqlQuery).withResult { result =>
+          session.sql(sqlQuery).withResult { result =>
             // Verify the results are correct and complete
             assert(result.length == 2000)
 
@@ -2215,10 +2212,7 @@ class ClientE2ETestSuite
             }
           }
         } finally {
-          // Clean up configurations
-          maxChunkSizeOpt.foreach { _ =>
-            spark.conf.unset("spark.connect.session.resultChunking.maxChunkSize")
-          }
+          session.close()
           arrowBatchInterceptor.clear()
         }
     }

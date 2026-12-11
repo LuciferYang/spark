@@ -750,6 +750,8 @@ class SparkSession private[sql] (
         case e: Exception => logWarning("session.stop: Failed to close the allocator", e)
       }
     }
+    // Keep a newer session if the same configuration was cached again.
+    SparkSession.sessions.asMap().remove(client.configuration, this)
     SparkSession.onSessionClose(this)
     SparkSession.server.synchronized {
       if (SparkSession.server.isDefined) {
