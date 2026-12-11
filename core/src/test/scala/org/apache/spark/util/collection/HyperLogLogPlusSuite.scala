@@ -17,7 +17,7 @@
 
 package org.apache.spark.util.collection
 
-import java.io.{ByteArrayInputStream, DataInputStream, IOException}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream, IOException}
 import java.nio.charset.StandardCharsets
 
 import org.apache.spark.SparkFunSuite
@@ -119,6 +119,64 @@ class HyperLogLogPlusSuite extends SparkFunSuite {
       assert(copy.cardinality() === original.cardinality(), clue)
       copy.addAll(estimator(p, sp, 0 until 3 * n))
       assert(copy.cardinality() === estimator(p, sp, 0 until 3 * n).cardinality(), clue)
+    }
+  }
+
+  // The tests below come from TestHyperLogLogPlus of stream-lib 2.9.8.
+
+  test("testOne: a single element") {
+    assert(estimator(8, 25, Seq("a")).cardinality() === 1)
+  }
+
+  test("testSortEncodedSet: sorting orders encoded hashes by index and run length") {
+    val sorted = HyperLogLogPlus.sortEncodedSet(Array(655403, 655416, 655425), 3)
+    assert(sorted === Array(655403, 655425, 655416))
+  }
+
+  test("testSerializationWithNewSortMethod: serialized bytes of extreme hashes") {
+    val hll = new HyperLogLogPlus(14, 25)
+    Seq(0x0000000000000000L, 0x7FFFFFFFFFFFFFFFL, 0x8000000000000000L, 0xFFFFFFFFFFFFFFFFL)
+      .foreach(hll.offerHashed)
+    val out = new ByteArrayOutputStream()
+    hll.writeTo(new DataOutputStream(out))
+    assert(out.toByteArray === Array[Byte](-1, -1, -1, -2, 14, 25, 1, 4, 25, -27, -1, -1, 15,
+      -101, -128, -128, -16, 7, -27, -1, -1, -97, 8))
+  }
+
+  test("testMerge_SparseIntersection: merging sparse estimators that share an element") {
+    val a = estimator(11, 16, Seq(12, 13, 22, 34, 38, 40, 41, 46, 49))
+    val b = estimator(11, 16, Seq(2, 6, 19, 29, 41, 48))
+    assert(a.cardinality() === 9)
+    assert(b.cardinality() === 6)
+    a.addAll(b)
+    assert(a.cardinality() === 14)
+  }
+
+  test("testMergeSelf: a copy read back from writeTo has the same estimate, also merged") {
+    val rnd = new java.util.Random(42)
+    for {
+      n <- Seq(0, 1, 10, 100, 1000, 10000, 100000)
+      p <- 4 to 20
+      sp <- Seq(0, p, 16, 20, 25, 32).distinct if sp == 0 || sp >= p
+    } {
+      val clue = s"p = $p, sp = $sp, n = $n"
+      val hll = estimator(p, sp, Seq.fill(n)(rnd.nextDouble()))
+      val out = new ByteArrayOutputStream()
+      hll.writeTo(new DataOutputStream(out))
+      val copy =
+        HyperLogLogPlus.readFrom(new DataInputStream(new ByteArrayInputStream(out.toByteArray)))
+      assert(copy.cardinality() === hll.cardinality(), clue)
+      copy.addAll(hll)
+      assert(copy.cardinality() === hll.cardinality(), clue)
+    }
+  }
+
+  test("testSmallCardinalityRepeatedInsert: repeated values do not change the estimate") {
+    val rnd = new java.util.Random(42)
+    val values = (0 until 15000).map(i => s"i$i")
+    val repeated = values.flatMap(v => Seq.fill(rnd.nextInt(200) + 1)(v))
+    Seq((14, 25), (14, 0)).foreach { case (p, sp) =>
+      assert(estimator(p, sp, repeated).cardinality() === estimator(p, sp, values).cardinality())
     }
   }
 

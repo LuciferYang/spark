@@ -29,6 +29,8 @@ import java.util.Arrays;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.spark.annotation.Private;
 
 /**
@@ -118,7 +120,8 @@ public final class HyperLogLogPlus implements Serializable {
     offerHashed(hash64(o));
   }
 
-  private void offerHashed(long hashedLong) {
+  @VisibleForTesting
+  void offerHashed(long hashedLong) {
     if (format == Format.NORMAL) {
       // The first p bits are the register index. The run length counts the leading zeros of
       // the remaining bits plus one; the bit set at position p - 1 bounds it.
@@ -430,7 +433,8 @@ public final class HyperLogLogPlus implements Serializable {
     }
   }
 
-  private static int[] sortEncodedSet(int[] encodedSet, int validIndex) {
+  @VisibleForTesting
+  static int[] sortEncodedSet(int[] encodedSet, int validIndex) {
     int[] result = new int[validIndex];
     for (int i = 0; i < validIndex; ++i) {
       result[i] = transformToSortRepresentation(encodedSet[i]);
