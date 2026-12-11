@@ -438,20 +438,23 @@ class ClientE2ETestSuite
           .build())
       .create()
 
-    val df2 = spark2.range(10).limit(3)
+    try {
+      val df2 = spark2.range(10).limit(3)
 
-    assertThrows[SparkException] {
-      df.union(df2).collect()
+      assertThrows[SparkException] {
+        df.union(df2).collect()
+      }
+
+      assertThrows[SparkException] {
+        df.unionByName(df2).collect()
+      }
+
+      assertThrows[SparkException] {
+        df.join(df2).collect()
+      }
+    } finally {
+      spark2.close()
     }
-
-    assertThrows[SparkException] {
-      df.unionByName(df2).collect()
-    }
-
-    assertThrows[SparkException] {
-      df.join(df2).collect()
-    }
-
   }
 
   test("write without table or path") {
@@ -1805,7 +1808,11 @@ class ClientE2ETestSuite
             .copy(maxRetries = Some(10), maxBackoff = Some(FiniteDuration(30, "s"))))
           .build())
       .create()
-    assert(sparkWithLowerMaxMessageSize.range(maxBatchSize).collect().length == maxBatchSize)
+    try {
+      assert(sparkWithLowerMaxMessageSize.range(maxBatchSize).collect().length == maxBatchSize)
+    } finally {
+      sparkWithLowerMaxMessageSize.close()
+    }
   }
 
   test("SPARK-50965: Multiple positional parameterized nodes in the parsed logical plan") {
