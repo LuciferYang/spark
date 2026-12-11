@@ -25,7 +25,6 @@ import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 
-import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.io.SequenceFile.CompressionType
 import org.apache.hadoop.io.compress.CompressionCodec
@@ -43,7 +42,7 @@ import org.apache.spark.partial.{BoundedDouble, PartialResult}
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.util.{SerializableConfiguration, SerializableJobConf, Utils}
 import org.apache.spark.util.ArrayImplicits._
-import org.apache.spark.util.collection.CompactBuffer
+import org.apache.spark.util.collection.{CompactBuffer, HyperLogLogPlus}
 import org.apache.spark.util.random.StratifiedSamplingUtils
 
 /**

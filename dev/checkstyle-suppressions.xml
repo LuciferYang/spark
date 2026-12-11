@@ -67,6 +67,8 @@
     <suppress checks="Header"
       files="src/main/java/org/apache/spark/network/util/LimitedInputStream.java" />
     <suppress checks="Header"
+      files="core/src/main/java/org/apache/spark/util/collection/HyperLogLogPlus(BiasData)?.java" />
+    <suppress checks="Header"
       files="src/test/java/org/apache/spark/util/collection/TestTimSort.java" />
     <suppress checks=".*"
               files="src/main/java/org/apache/spark/sql/execution/streaming/state/StateMessage.java"/>
