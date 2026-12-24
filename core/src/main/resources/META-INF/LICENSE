@@ -209,8 +209,8 @@ for text of these licenses.
 
 Apache Software Foundation License 2.0
 --------------------------------------
+com.google.guava:failureaccess
 com.google.guava:guava
-com.google.protobuf:protobuf-java
 core/src/main/java/org/apache/spark/util/collection/TimSort.java
 core/src/main/resources/org/apache/spark/ui/static/bootstrap*
 core/src/main/resources/org/apache/spark/ui/static/vis*
@@ -219,13 +219,21 @@ core/src/main/resources/org/apache/spark/ui/static/d3-flamegraph.css
 org.eclipse.jetty:jetty-client
 org.eclipse.jetty:jetty-http
 org.eclipse.jetty:jetty-io
-org.eclipse.jetty:jetty-plus
-org.eclipse.jetty:jetty-proxy
 org.eclipse.jetty:jetty-security
 org.eclipse.jetty:jetty-server
-org.eclipse.jetty:jetty-servlet
-org.eclipse.jetty:jetty-servlets
+org.eclipse.jetty:jetty-session
 org.eclipse.jetty:jetty-util
+org.eclipse.jetty.compression:jetty-compression-common
+org.eclipse.jetty.compression:jetty-compression-gzip
+org.eclipse.jetty.compression:jetty-compression-server
+org.eclipse.jetty.ee10:jetty-ee10-plus
+org.eclipse.jetty.ee10:jetty-ee10-proxy
+org.eclipse.jetty.ee10:jetty-ee10-servlet
+org.eclipse.jetty.ee10:jetty-ee10-servlets
+
+BSD 3-Clause
+------------
+com.google.protobuf:protobuf-java
 
 MIT License
 -----------

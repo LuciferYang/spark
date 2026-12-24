@@ -395,14 +395,14 @@ which has the following notices:
     Copyright 2002-2012 Ramnivas Laddad, Juergen Hoeller, Chris Beams
 
 The binary distribution of this product bundles binaries of
-Jetty 11.0.20,
+Jetty 12.1.13,
 which has the following notices:
 =========================
 Notices for Eclipse Jetty
 =========================
 This content is produced and maintained by the Eclipse Jetty project.
 
-Project home: https://eclipse.dev/jetty/
+Project home: https://jetty.org/
 
 Trademarks
 ----------
@@ -458,7 +458,7 @@ The following dependencies are ASL2 licensed.
 The following dependencies are ASL2 licensed.  Based on selected classes from
 following Apache Tomcat jars, all ASL2 licensed.
 
- * org.mortbay.jasper:apache-jsp
+ * org.mortbay.jasper:mortbay-apache-jsp
  * org.apache.tomcat:tomcat-jasper
  * org.apache.tomcat:tomcat-juli
  * org.apache.tomcat:tomcat-jsp-api
@@ -467,7 +467,7 @@ following Apache Tomcat jars, all ASL2 licensed.
  * org.apache.tomcat:tomcat-api
  * org.apache.tomcat:tomcat-util-scan
  * org.apache.tomcat:tomcat-util
- * org.mortbay.jasper:apache-el
+ * org.mortbay.jasper:mortbay-apache-el
  * org.apache.tomcat:tomcat-jasper-el
  * org.apache.tomcat:tomcat-el-api
 
@@ -517,12 +517,6 @@ Copyright 2001-2015 The Apache Software Foundation
 
 Apache Commons Configuration
 Copyright 2001-2008 The Apache Software Foundation
-
-Apache Jakarta Commons Digester
-Copyright 2001-2006 The Apache Software Foundation
-
-Apache Commons BeanUtils
-Copyright 2000-2008 The Apache Software Foundation
 
 Curator Client
 Copyright 2011-2015 The Apache Software Foundation
@@ -644,17 +638,11 @@ Copyright 2017 The Apache Software Foundation
 Apache Commons CLI
 Copyright 2001-2009 The Apache Software Foundation
 
-Apache Commons Daemon
-Copyright 1999-2019 The Apache Software Foundation
-
 Apache Commons IO
 Copyright 2002-2012 The Apache Software Foundation
 
 Apache Parquet Hadoop Bundle (Incubating)
 Copyright 2015 The Apache Software Foundation
-
-Apache Extras Companion for log4j 1.2.
-Copyright 2007 The Apache Software Foundation
 
 Apache Commons Logging
 Copyright 2003-2013 The Apache Software Foundation
@@ -717,9 +705,6 @@ Copyright 2001-2010 The Apache Software Foundation
 
 Apache Java Data Objects (JDO)
 Copyright 2005-2006 The Apache Software Foundation
-
-Apache Jakarta HttpClient
-Copyright 1999-2007 The Apache Software Foundation
 
 Apache HttpClient
 Copyright 1999-2017 The Apache Software Foundation
@@ -1140,14 +1125,23 @@ The Android Open Source Project
 Apache Yetus - Audience Annotations
 Copyright 2015-2017 The Apache Software Foundation
 
-Ehcache V3
-Copyright 2014-2016 Terracotta, Inc.
+Apache DataSketches Memory
+Copyright 2024 - The Apache Software Foundation
 
-The product includes software from the Apache Commons Lang project,
-under the Apache License 2.0 (see: org.ehcache.impl.internal.classes.commonslang)
+Copyright 2015-2018 Yahoo Inc.
+Copyright 2019-2020 Verizon Media
+Copyright 2021 Yahoo Inc.
 
-Apache Geronimo JCache Spec 1.0
-Copyright 2003-2014 The Apache Software Foundation
+Prior to moving to ASF, the software for this project was developed at
+Yahoo Inc. (https://developer.yahoo.com).
+
+Apache WebServices - XmlSchema
+Copyright 2004-2023 The Apache Software Foundation
+
+Portions Copyright 2006 International Business Machines Corp.
+
+Portions Copyright (C) World Wide Web Consortium 2006, 2007 and licensed under the
+three-part BSD license.
 
 Token provider
 Copyright 2014-2017 The Apache Software Foundation

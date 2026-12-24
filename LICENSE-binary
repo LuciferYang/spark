@@ -212,10 +212,13 @@ com.fasterxml.jackson.dataformat:jackson-dataformat-yaml
 com.fasterxml.jackson.datatype:jackson-datatype-jsr310
 com.fasterxml.jackson.module:jackson-module-scala_2.13
 com.github.joshelser:dropwizard-metrics-hadoop-metrics2-reporter
+com.google.android:annotations
+com.google.api.grpc:proto-google-common-protos
 com.google.code.findbugs:jsr305
 com.google.code.gson:gson
 com.google.crypto.tink:tink
 com.google.flatbuffers:flatbuffers-java
+com.google.guava:failureaccess
 com.google.guava:guava
 com.ning:compress-lzf
 com.tdunning:json
@@ -264,6 +267,16 @@ io.fabric8:volcano-client
 io.fabric8:volcano-model
 io.fabric8:zjsonpatch
 io.github.java-diff-utils:java-diff-utils
+io.grpc:grpc-api
+io.grpc:grpc-context
+io.grpc:grpc-core
+io.grpc:grpc-inprocess
+io.grpc:grpc-netty
+io.grpc:grpc-protobuf
+io.grpc:grpc-protobuf-lite
+io.grpc:grpc-services
+io.grpc:grpc-stub
+io.grpc:grpc-util
 io.jsonwebtoken:jjwt-api
 io.jsonwebtoken:jjwt-impl
 io.jsonwebtoken:jjwt-jackson
@@ -289,8 +302,10 @@ io.netty:netty-transport-classes-kqueue
 io.netty:netty-transport-native-epoll
 io.netty:netty-transport-native-kqueue
 io.netty:netty-transport-native-unix-common
+io.perfmark:perfmark-api
 io.vertx:vertx-auth-common
 io.vertx:vertx-core
+io.vertx:vertx-uri-template
 io.vertx:vertx-web-client
 io.vertx:vertx-web-common
 jakarta.inject:jakarta.inject-api
@@ -371,13 +386,17 @@ org.datanucleus:javax.jdo
 org.eclipse.jetty:jetty-client
 org.eclipse.jetty:jetty-http
 org.eclipse.jetty:jetty-io
-org.eclipse.jetty:jetty-plus
-org.eclipse.jetty:jetty-proxy
 org.eclipse.jetty:jetty-security
 org.eclipse.jetty:jetty-server
-org.eclipse.jetty:jetty-servlet
-org.eclipse.jetty:jetty-servlets
+org.eclipse.jetty:jetty-session
 org.eclipse.jetty:jetty-util
+org.eclipse.jetty.compression:jetty-compression-common
+org.eclipse.jetty.compression:jetty-compression-gzip
+org.eclipse.jetty.compression:jetty-compression-server
+org.eclipse.jetty.ee10:jetty-ee10-plus
+org.eclipse.jetty.ee10:jetty-ee10-proxy
+org.eclipse.jetty.ee10:jetty-ee10-servlet
+org.eclipse.jetty.ee10:jetty-ee10-servlets
 org.glassfish.jersey.containers:jersey-container-servlet
 org.glassfish.jersey.containers:jersey-container-servlet-core
 org.glassfish.jersey.core:jersey-client
@@ -433,6 +452,7 @@ BSD 2-Clause
 ------------
 com.github.luben:zstd-jni
 com.github.wendykierp:JTransforms
+dnsjava:dnsjava (shaded in org.apache.hadoop:hadoop-client-runtime)
 javolution:javolution
 jline:jline
 pl.edu.icm:JLargeArrays
@@ -445,6 +465,7 @@ BSD 3-Clause
 com.esotericsoftware:kryo-shaded
 com.esotericsoftware:minlog
 com.esotericsoftware:reflectasm
+com.google.re2j:re2j (shaded in org.apache.hadoop:hadoop-client-runtime)
 com.google.protobuf:protobuf-java
 com.thoughtworks.paranamer:paranamer
 net.sf.py4j:py4j
@@ -461,7 +482,7 @@ org.locationtech.jts:jts-core
 org.threeten:threeten-extra
 
 python/lib/py4j-*-src.zip
-python/pyspark/cloudpickle.py
+python/pyspark/cloudpickle/*.py
 python/pyspark/join.py
 
 The CSS style for the navigation sidebar of the documentation was originally
@@ -476,7 +497,8 @@ dev.ludovic.netlib:blas
 dev.ludovic.netlib:arpack
 dev.ludovic.netlib:lapack
 net.razorvine:pickle
-org.typelevel:algebra_2.13:jar
+org.codehaus.mojo:animal-sniffer-annotations
+org.typelevel:algebra_2.13
 org.typelevel:cats-kernel_2.13
 org.typelevel:spire_2.13
 org.typelevel:spire-macros_2.13
@@ -507,6 +529,7 @@ Common Development and Distribution License (CDDL) 1.1
 ------------------------------------------------------
 javax.transaction:jta http://www.oracle.com/technetwork/java/index.html
 javax.servlet:javax.servlet-api https://oss.oracle.com/licenses/CDDL+GPL-1.1
+javax.servlet.jsp:jsp-api (shaded in org.apache.hadoop:hadoop-client-runtime)
 
 
 
@@ -533,11 +556,11 @@ Creative Commons CC0 1.0 Universal Public Domain Dedication
 -----------------------------------------------------------
 (see LICENSE-CC0.txt)
 
-data/mllib/images/kittens/29.5.a_b_EGDP022204.jpg
-data/mllib/images/kittens/54893.jpg
-data/mllib/images/kittens/DP153539.jpg
-data/mllib/images/kittens/DP802813.jpg
-data/mllib/images/multi-channel/chr30.4.184.jpg
+data/mllib/images/origin/kittens/29.5.a_b_EGDP022204.jpg
+data/mllib/images/origin/kittens/54893.jpg
+data/mllib/images/origin/kittens/DP153539.jpg
+data/mllib/images/origin/kittens/DP802813.jpg
+data/mllib/images/origin/multi-channel/chr30.4.184.jpg
 
 Unicode/ICU License
 -------------------
